@@ -9,7 +9,7 @@ from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from fmslist import FindMeStoreItemList
+from fmslist import FindMeStoreItemList, Period
 
 from fms_sync.db import CatalogDB
 from fms_sync.sheet import sync_to_google_sheet
@@ -98,12 +98,31 @@ def main() -> None:
             print(f"Another fms-sync instance is already running (lock: {lock_path}). Skipping.")
             return
 
-        print("Fetching items from FindMeStore...")
+        db = CatalogDB(args.db)
+        known_preorders = db.get_known_preorder_periods()
+
+        print(
+            f"Fetching items from FindMeStore "
+            f"(skipping preorder HTML fetch for {len(known_preorders)} cached items)..."
+        )
         fms = FindMeStoreItemList()
-        items = fms.get_items(fill_quantity=True, fill_preorder_period=True)
+        try:
+            items = fms.get_items(
+                fill_quantity=True,
+                fill_preorder_period=True,
+                skip_preorder_ids=known_preorders.keys(),
+            )
+        except Exception as exc:
+            db.record_failed_sync(f"{type(exc).__name__}: {exc}")
+            print(f"Sync aborted due to error: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+        for item in items:
+            if item.preorder_period is None and item.id in known_preorders:
+                start_dt, end_dt = known_preorders[item.id]
+                item.preorder_period = Period(start_dt, end_dt)
         print(f"Fetched {len(items)} items.")
 
-        db = CatalogDB(args.db)
         summary = db.sync_items(items, suppress_events=args.seed_only)
         print(
             f"SQLite sync #{summary.sync_run_id} complete: "

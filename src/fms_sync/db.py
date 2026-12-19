@@ -117,6 +117,38 @@ class CatalogDB:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
 
+    def record_failed_sync(self, error_message: str, *, now: datetime | None = None) -> int:
+        """Record a failed sync run without modifying items/variants/events."""
+        now_iso = _iso_utc(now or datetime.now(timezone.utc))
+        assert now_iso is not None
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO sync_runs (started_at, finished_at, status, error_message)
+                VALUES (?, ?, 'error', ?)
+                """,
+                (now_iso, now_iso, error_message[:500]),
+            )
+            return int(cur.lastrowid)
+
+    def get_known_preorder_periods(self) -> dict[int, tuple[datetime, datetime]]:
+        """Return item_id -> (preorder_start, preorder_end) already stored in catalog.db."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, preorder_start, preorder_end
+                FROM items
+                WHERE preorder_start IS NOT NULL AND preorder_end IS NOT NULL
+                """
+            ).fetchall()
+        result: dict[int, tuple[datetime, datetime]] = {}
+        for r in rows:
+            result[int(r["id"])] = (
+                datetime.fromisoformat(str(r["preorder_start"])),
+                datetime.fromisoformat(str(r["preorder_end"])),
+            )
+        return result
+
     def sync_items(
         self,
         items: Sequence[Any],
@@ -138,7 +170,9 @@ class CatalogDB:
 
             existing_items = {
                 row["id"]: row
-                for row in conn.execute("SELECT id, first_seen_at FROM items").fetchall()
+                for row in conn.execute(
+                    "SELECT id, first_seen_at, preorder_start, preorder_end FROM items"
+                ).fetchall()
             }
             existing_variants = {
                 row["id"]: row
@@ -191,12 +225,20 @@ class CatalogDB:
                 preorder_start = (
                     _iso_utc(item.preorder_period.start_time)
                     if item.preorder_period
-                    else None
+                    else (
+                        existing_items[item.id]["preorder_start"]
+                        if not is_new_item
+                        else None
+                    )
                 )
                 preorder_end = (
                     _iso_utc(item.preorder_period.end_time)
                     if item.preorder_period
-                    else None
+                    else (
+                        existing_items[item.id]["preorder_end"]
+                        if not is_new_item
+                        else None
+                    )
                 )
 
                 conn.execute(

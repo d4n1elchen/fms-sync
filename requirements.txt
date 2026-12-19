@@ -1,3 +1,3 @@
-fmslist @ git+https://github.com/d4n1elchen/fmslist.git@2bb4205
+fmslist @ git+https://github.com/d4n1elchen/fmslist.git@39ef46d
 gspread==6.2.1
 pytz==2025.2
