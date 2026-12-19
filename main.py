@@ -127,11 +127,19 @@ def run_once(args: argparse.Namespace) -> bool:
             print(f"Sync aborted due to error: {exc}", file=sys.stderr)
             return False
 
+        # Deduplicate by item.id in case Shopify pagination shifts during a live product drop
+        deduped_items = list({item.id: item for item in items}.values())
+        if len(deduped_items) != len(items):
+            print(
+                f"Deduplicated {len(items) - len(deduped_items)} duplicate item(s) from pagination shift."
+            )
+        items = deduped_items
+
         for item in items:
             if item.preorder_period is None and item.id in known_preorders:
                 start_dt, end_dt = known_preorders[item.id]
                 item.preorder_period = Period(start_dt, end_dt)
-        print(f"Fetched {len(items)} items.")
+        print(f"Fetched {len(items)} unique items.")
 
         summary = db.sync_items(items, suppress_events=args.seed_only)
         print(
