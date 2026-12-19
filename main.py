@@ -148,6 +148,21 @@ def run_once(args: argparse.Namespace) -> bool:
             f"{summary.event_count} events (seeded={summary.seeded}, breakdown={summary.events_by_type})."
         )
 
+        # Fetch and sync collections AFTER item events so `new_collection` notifications are posted last
+        try:
+            collections = fms.get_collections()
+            col_seeded, col_events = db.sync_collections(
+                collections,
+                sync_run_id=summary.sync_run_id,
+                suppress_events=args.seed_only,
+            )
+            print(
+                f"Collections sync complete: {len(collections)} collections, "
+                f"{col_events} new_collection events (seeded={col_seeded})."
+            )
+        except Exception as exc:
+            print(f"Collections sync skipped due to error: {exc}", file=sys.stderr)
+
         if args.sheet_id:
             print(f"Syncing to Google Sheet {args.sheet_id}...")
             try:

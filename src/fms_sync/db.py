@@ -61,6 +61,20 @@ CREATE TABLE IF NOT EXISTS catalog_events (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS collections (
+    id INTEGER PRIMARY KEY,
+    handle TEXT NOT NULL,
+    title TEXT NOT NULL,
+    link TEXT NOT NULL,
+    image_url TEXT,
+    products_count INTEGER NOT NULL DEFAULT 0,
+    published_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE INDEX IF NOT EXISTS idx_variants_item_id ON variants(item_id);
 CREATE INDEX IF NOT EXISTS idx_items_vendor ON items(vendor);
 CREATE INDEX IF NOT EXISTS idx_items_preorder_end ON items(preorder_end);
@@ -424,3 +438,114 @@ class CatalogDB:
             event_count=len(events),
             events_by_type=events_by_type,
         )
+
+    def sync_collections(
+        self,
+        collections: Sequence[Any],
+        *,
+        sync_run_id: int,
+        now: datetime | None = None,
+        suppress_events: bool = False,
+    ) -> tuple[bool, int]:
+        """
+        Upsert Shopify collections and emit `new_collection` events AFTER item events.
+        Returns (seeded, new_collection_event_count).
+        """
+        now_iso = _iso_utc(now or datetime.now(timezone.utc))
+        assert now_iso is not None
+
+        with self._connect() as conn:
+            existing = {
+                row["id"]: row
+                for row in conn.execute(
+                    "SELECT id, first_seen_at, products_count FROM collections"
+                ).fetchall()
+            }
+            is_initial_seed = len(existing) == 0
+            emit_events = (not is_initial_seed) and (not suppress_events)
+
+            seen_ids: set[int] = set()
+            events: list[tuple[Any, ...]] = []
+
+            for col in collections:
+                seen_ids.add(col.id)
+                old_row = existing.get(col.id)
+                is_new = old_row is None
+                first_seen_at = now_iso if is_new else old_row["first_seen_at"]
+                products_count = int(col.products_count)
+
+                conn.execute(
+                    """
+                    INSERT INTO collections (
+                        id, handle, title, link, image_url, products_count,
+                        published_at, updated_at, first_seen_at, last_seen_at, is_active
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(id) DO UPDATE SET
+                        handle = excluded.handle,
+                        title = excluded.title,
+                        link = excluded.link,
+                        image_url = excluded.image_url,
+                        products_count = excluded.products_count,
+                        published_at = excluded.published_at,
+                        updated_at = excluded.updated_at,
+                        last_seen_at = excluded.last_seen_at,
+                        is_active = 1
+                    """,
+                    (
+                        col.id,
+                        col.handle,
+                        col.title,
+                        col.link,
+                        col.image_url,
+                        products_count,
+                        _iso_utc(col.published_at),
+                        _iso_utc(col.updated_at),
+                        first_seen_at,
+                        now_iso,
+                    ),
+                )
+
+                became_populated = (
+                    (not is_new)
+                    and int(old_row["products_count"]) == 0
+                    and products_count > 0
+                )
+                if emit_events and ((is_new and products_count > 0) or became_populated):
+                    events.append(
+                        (
+                            sync_run_id,
+                            "new_collection",
+                            col.id,
+                            None,
+                            None,
+                            None,
+                            None,
+                            products_count,
+                            now_iso,
+                        )
+                    )
+
+            if seen_ids:
+                inactive = [(cid,) for cid in existing if cid not in seen_ids]
+                if inactive:
+                    conn.executemany(
+                        "UPDATE collections SET is_active = 0 WHERE id = ?", inactive
+                    )
+
+            if events:
+                conn.executemany(
+                    """
+                    INSERT INTO catalog_events (
+                        sync_run_id, event_type, item_id, variant_id,
+                        old_available, new_available, old_quantity, new_quantity,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    events,
+                )
+                conn.execute(
+                    "UPDATE sync_runs SET event_count = event_count + ? WHERE id = ?",
+                    (len(events), sync_run_id),
+                )
+
+        return is_initial_seed, len(events)
