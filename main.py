@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from fmslist import FindMeStoreItemList
+
+from fms_sync.db import CatalogDB
+from fms_sync.sheet import sync_to_google_sheet
+
+
+@contextmanager
+def _exclusive_lock(lock_path: Path) -> Iterator[bool]:
+    """Cross-platform non-blocking file lock to prevent overlapping cron runs."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fp = open(lock_path, "a+", encoding="utf-8")
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                acquired = True
+            except OSError:
+                acquired = False
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            if os.name == "nt":
+                import msvcrt
+
+                try:
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        fp.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Sync FindMeStore catalog into SQLite and optionally Google Sheets."
+    )
+    parser.add_argument(
+        "--db",
+        type=str,
+        default="catalog.db",
+        help="Path to the SQLite catalog database (default: catalog.db).",
+    )
+    parser.add_argument(
+        "--sheet_id",
+        type=str,
+        default=None,
+        help="Optional Google Sheet ID to sync after updating SQLite.",
+    )
+    parser.add_argument(
+        "--service_account",
+        type=str,
+        default="service_account.json",
+        help="Path to Google API service_account.json (default: service_account.json).",
+    )
+    parser.add_argument(
+        "--seed-only",
+        action="store_true",
+        help="Update snapshot without emitting catalog_events.",
+    )
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    lock_path = Path(args.db).with_suffix(".lock")
+
+    with _exclusive_lock(lock_path) as acquired:
+        if not acquired:
+            print(f"Another fms-sync instance is already running (lock: {lock_path}). Skipping.")
+            return
+
+        print("Fetching items from FindMeStore...")
+        fms = FindMeStoreItemList()
+        items = fms.get_items(fill_quantity=True, fill_preorder_period=True)
+        print(f"Fetched {len(items)} items.")
+
+        db = CatalogDB(args.db)
+        summary = db.sync_items(items, suppress_events=args.seed_only)
+        print(
+            f"SQLite sync #{summary.sync_run_id} complete: "
+            f"{summary.item_count} items, {summary.variant_count} variants, "
+            f"{summary.event_count} events (seeded={summary.seeded}, breakdown={summary.events_by_type})."
+        )
+
+        if args.sheet_id:
+            print(f"Syncing to Google Sheet {args.sheet_id}...")
+            row_count = sync_to_google_sheet(
+                items,
+                sheet_id=args.sheet_id,
+                service_account_path=args.service_account,
+            )
+            print(f"Google Sheet updated with {row_count} variant rows.")
+
+
+if __name__ == "__main__":
+    main()
