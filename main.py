@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -86,17 +88,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Update snapshot without emitting catalog_events.",
     )
+    parser.add_argument(
+        "--interval_minutes",
+        type=float,
+        default=0,
+        help="If > 0, run continuously every N minutes (useful for Docker containers).",
+    )
     return parser
 
 
-def main() -> None:
-    args = build_parser().parse_args()
+def run_once(args: argparse.Namespace) -> bool:
+    """Execute a single sync cycle. Returns True on success, False on failure."""
     lock_path = Path(args.db).with_suffix(".lock")
 
     with _exclusive_lock(lock_path) as acquired:
         if not acquired:
-            print(f"Another fms-sync instance is already running (lock: {lock_path}). Skipping.")
-            return
+            print(
+                f"Another fms-sync instance is already running (lock: {lock_path}). Skipping."
+            )
+            return True
 
         db = CatalogDB(args.db)
         known_preorders = db.get_known_preorder_periods()
@@ -115,7 +125,7 @@ def main() -> None:
         except Exception as exc:
             db.record_failed_sync(f"{type(exc).__name__}: {exc}")
             print(f"Sync aborted due to error: {exc}", file=sys.stderr)
-            sys.exit(1)
+            return False
 
         for item in items:
             if item.preorder_period is None and item.id in known_preorders:
@@ -132,12 +142,45 @@ def main() -> None:
 
         if args.sheet_id:
             print(f"Syncing to Google Sheet {args.sheet_id}...")
-            row_count = sync_to_google_sheet(
-                items,
-                sheet_id=args.sheet_id,
-                service_account_path=args.service_account,
-            )
-            print(f"Google Sheet updated with {row_count} variant rows.")
+            try:
+                row_count = sync_to_google_sheet(
+                    items,
+                    sheet_id=args.sheet_id,
+                    service_account_path=args.service_account,
+                )
+                print(f"Google Sheet updated with {row_count} variant rows.")
+            except Exception as exc:
+                print(f"Google Sheet sync failed: {exc}", file=sys.stderr)
+                return False
+
+    return True
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    interval = float(args.interval_minutes)
+
+    if interval <= 0:
+        ok = run_once(args)
+        if not ok:
+            sys.exit(1)
+        return
+
+    stop_event = threading.Event()
+
+    def _handle_stop(signum: int, _frame: object) -> None:
+        print(f"Received signal {signum}, shutting down fms-sync loop...")
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    print(f"Starting fms-sync loop (interval={interval:g} minutes)...")
+    while not stop_event.is_set():
+        run_once(args)
+        if stop_event.wait(interval * 60.0):
+            break
+    print("fms-sync stopped cleanly.")
 
 
 if __name__ == "__main__":
