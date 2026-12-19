@@ -357,7 +357,9 @@ class CatalogDB:
                             old_qty,
                             new_qty,
                         )
-                    elif old_avail == 0 and new_avail == 1:
+                    elif (old_avail == 0 and new_avail == 1) or (
+                        old_avail == 1 and new_avail == 1 and old_qty == 0 and new_qty > 0
+                    ):
                         record_event(
                             "restock",
                             item.id,
