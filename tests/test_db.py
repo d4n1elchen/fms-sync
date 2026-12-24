@@ -147,6 +147,93 @@ class CatalogDBTests(unittest.TestCase):
         self.assertIn("new_item", by_type)
         self.assertEqual(by_type["new_item"]["item_id"], 2)
 
+    def test_collection_became_featured_emits_once_and_preserves_banner(self) -> None:
+        @dataclass
+        class FakeCollection:
+            id: int
+            handle: str
+            title: str
+            link: str
+            image_url: str | None
+            products_count: int
+            published_at: datetime
+            updated_at: datetime
+
+        t = datetime(2026, 12, 16, 7, 0, tzinfo=timezone.utc)
+        summary = self.db.sync_items([make_item(1, "BD", [make_variant(101, True, 50)])])
+
+        # Seed: pre-created collection with products_count=2 and no banner yet
+        seeded, cnt = self.db.sync_collections(
+            [
+                FakeCollection(
+                    id=500,
+                    handle="fukakai3",
+                    title="不可解参再販",
+                    link="https://findmestore.thinkr.jp/collections/fukakai3",
+                    image_url=None,
+                    products_count=2,
+                    published_at=t,
+                    updated_at=t,
+                )
+            ],
+            sync_run_id=summary.sync_run_id,
+        )
+        self.assertTrue(seeded)
+        self.assertEqual(cnt, 0)
+
+        # Launch: banner appears on homepage slider -> emits 1 new_collection event
+        seeded, cnt = self.db.sync_collections(
+            [
+                FakeCollection(
+                    id=500,
+                    handle="fukakai3",
+                    title="不可解参再販",
+                    link="https://findmestore.thinkr.jp/collections/fukakai3",
+                    image_url="https://cdn.example.com/hukakai.jpg",
+                    products_count=2,
+                    published_at=t,
+                    updated_at=t,
+                )
+            ],
+            sync_run_id=summary.sync_run_id,
+        )
+        self.assertFalse(seeded)
+        self.assertEqual(cnt, 1)
+
+        # Later: banner leaves homepage slider (None) and comes back -> preserved, no duplicate event
+        _, cnt2 = self.db.sync_collections(
+            [
+                FakeCollection(
+                    id=500,
+                    handle="fukakai3",
+                    title="不可解参再販",
+                    link="https://findmestore.thinkr.jp/collections/fukakai3",
+                    image_url=None,
+                    products_count=2,
+                    published_at=t,
+                    updated_at=t,
+                )
+            ],
+            sync_run_id=summary.sync_run_id,
+        )
+        self.assertEqual(cnt2, 0)
+        _, cnt3 = self.db.sync_collections(
+            [
+                FakeCollection(
+                    id=500,
+                    handle="fukakai3",
+                    title="不可解参再販",
+                    link="https://findmestore.thinkr.jp/collections/fukakai3",
+                    image_url="https://cdn.example.com/hukakai.jpg",
+                    products_count=2,
+                    published_at=t,
+                    updated_at=t,
+                )
+            ],
+            sync_run_id=summary.sync_run_id,
+        )
+        self.assertEqual(cnt3, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

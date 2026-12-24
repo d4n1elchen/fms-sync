@@ -460,7 +460,7 @@ class CatalogDB:
             existing = {
                 row["id"]: row
                 for row in conn.execute(
-                    "SELECT id, first_seen_at, products_count FROM collections"
+                    "SELECT id, first_seen_at, products_count, image_url FROM collections"
                 ).fetchall()
             }
             is_initial_seed = len(existing) == 0
@@ -475,6 +475,7 @@ class CatalogDB:
                 is_new = old_row is None
                 first_seen_at = now_iso if is_new else old_row["first_seen_at"]
                 products_count = int(col.products_count)
+                old_image_url = old_row["image_url"] if old_row is not None else None
 
                 conn.execute(
                     """
@@ -486,7 +487,7 @@ class CatalogDB:
                         handle = excluded.handle,
                         title = excluded.title,
                         link = excluded.link,
-                        image_url = excluded.image_url,
+                        image_url = COALESCE(excluded.image_url, collections.image_url),
                         products_count = excluded.products_count,
                         published_at = excluded.published_at,
                         updated_at = excluded.updated_at,
@@ -512,7 +513,17 @@ class CatalogDB:
                     and int(old_row["products_count"]) == 0
                     and products_count > 0
                 )
-                if emit_events and ((is_new and products_count > 0) or became_populated):
+                became_featured = (
+                    (not is_new)
+                    and (not old_image_url)
+                    and bool(col.image_url)
+                    and products_count > 0
+                )
+                if emit_events and (
+                    (is_new and products_count > 0)
+                    or became_populated
+                    or became_featured
+                ):
                     events.append(
                         (
                             sync_run_id,
